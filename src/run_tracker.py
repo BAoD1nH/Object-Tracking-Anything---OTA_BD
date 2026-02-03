@@ -1,61 +1,65 @@
 import cv2
 import pandas as pd
+import json
 from ultralytics import YOLO
 import os
 import torch
 
 # ================= CẤU HÌNH (SETUP) =================
-# Đường dẫn video input (Bạn sửa tên file tại đây)
 VIDEO_PATH = "../data/test/traffic_test.mp4" 
-
-# Tên Model (Dùng bản Small cho nhanh, máy 4060 cân tốt)
 MODEL_NAME = "yolo11s.pt"
-
-# Thư mục chứa kết quả
 OUTPUT_DIR = "../output/ota_yolov11_bytetrack"
 
-# Các class ID trong COCO dataset liên quan đến giao thông VN
 # 0: person, 1: bicycle, 2: car, 3: motorcycle, 5: bus, 7: truck
 TARGET_CLASSES = [0, 1, 2, 3, 5, 7] 
-
-# Ngưỡng tin cậy (Chỉ lấy box có độ tự tin > 30%)
 CONF_THRESHOLD = 0.3 
 # ====================================================
 
 def main():
-    # 0. Kiểm tra GPU lần cuối
+    # 0. Kiểm tra thiết bị
     device = 0 if torch.cuda.is_available() else 'cpu'
-    print(f"🚀 Đang chạy trên: {torch.cuda.get_device_name(0) if device == 0 else 'CPU'}")
+    print(f"🚀 Device: {torch.cuda.get_device_name(0) if device == 0 else 'CPU'}")
 
-    # 1. Tạo thư mục output
+    # 1. Tạo đường dẫn output
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     video_name = os.path.splitext(os.path.basename(VIDEO_PATH))[0]
-    output_video_path = os.path.join(OUTPUT_DIR, f"{video_name}_tracked.mp4")
-    output_csv_path = os.path.join(OUTPUT_DIR, f"{video_name}_metrics.csv")
+    
+    # Định nghĩa tên các file output
+    out_video = os.path.join(OUTPUT_DIR, f"{video_name}_tracked.mp4")
+    out_csv = os.path.join(OUTPUT_DIR, f"{video_name}_metrics.csv")
+    out_json = os.path.join(OUTPUT_DIR, f"{video_name}_metrics.json") # File JSON mới
 
     # 2. Load Model
-    print(f"📥 Đang tải model {MODEL_NAME}...")
+    print(f"📥 Loading {MODEL_NAME}...")
     model = YOLO(MODEL_NAME)
 
-    # 3. Mở Video Input
+    # 3. Mở Video
     cap = cv2.VideoCapture(VIDEO_PATH)
     if not cap.isOpened():
-        print(f"❌ LỖI: Không tìm thấy file video tại '{VIDEO_PATH}'")
+        print(f"❌ Error: Không thể mở {VIDEO_PATH}")
         return
 
-    # Lấy thông số video để thiết lập Video Writer
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = cap.get(cv2.CAP_PROP_FPS)
-    
-    # Khởi tạo Video Writer để lưu video kết quả
-    # 'mp4v' là codec phổ biến cho mp4
-    out = cv2.VideoWriter(output_video_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    # List để lưu dữ liệu Metrics
-    metrics_data = []
+    out = cv2.VideoWriter(out_video, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
 
-    print("▶️ Bắt đầu xử lý... (Nhấn Ctrl+C để dừng đột ngột)")
+    # Cấu trúc dữ liệu cho CSV và JSON
+    csv_data = [] 
+    json_data = {
+        "video_info": {
+            "name": video_name,
+            "width": w,
+            "height": h,
+            "fps": fps,
+            "total_frames": total_frames
+        },
+        "frames": [] # Sẽ chứa danh sách các frame và object bên trong
+    }
+
+    print("▶️ Processing...")
     frame_count = 0
 
     while cap.isOpened():
@@ -64,10 +68,8 @@ def main():
             break
         
         frame_count += 1
-
-        # ================= TRACKING CORE =================
-        # persist=True: BẮT BUỘC để giữ ID liên tục giữa các frame
-        # tracker="bytetrack.yaml": Thuật toán tracking tốt cho xe cộ
+        
+        # --- TRACKING ---
         results = model.track(
             frame, 
             persist=True, 
@@ -75,65 +77,75 @@ def main():
             classes=TARGET_CLASSES,
             tracker="bytetrack.yaml",
             device=device,
-            verbose=False # Tắt log rác trong terminal
+            verbose=False
         )
-        # =================================================
+        
+        # Tạo object chứa info của frame hiện tại cho JSON
+        current_frame_info = {
+            "frame_id": frame_count,
+            "objects": []
+        }
 
-        # Xử lý kết quả trả về
         if results[0].boxes.id is not None:
-            # Lấy data từ GPU về CPU để xử lý
             boxes = results[0].boxes.xyxy.cpu().numpy()
             track_ids = results[0].boxes.id.int().cpu().tolist()
             clss = results[0].boxes.cls.int().cpu().tolist()
             confs = results[0].boxes.conf.cpu().tolist()
 
-            # Vẽ bounding box & ID lên frame
             annotated_frame = results[0].plot()
 
             # Lưu thông tin vào list metrics
             for box, track_id, cls, conf in zip(boxes, track_ids, clss, confs):
                 class_name = model.names[cls]
-                metrics_data.append({
+                
+                # --- FIX: Ép kiểu sang float chuẩn của Python trước khi làm tròn ---
+                x1, y1, x2, y2 = [round(float(val), 2) for val in box]
+                conf_score = round(float(conf), 4)
+                # -----------------------------------------------------------------
+
+                # 1. Đẩy vào CSV List (Dạng phẳng)
+                csv_data.append({
                     "Frame": frame_count,
-                    "Track_ID": track_id,
+                    "Track_ID": int(track_id), # Ép kiểu int cho chắc
                     "Class": class_name,
-                    "Confidence": round(conf, 2),
-                    "Box_x1": round(box[0], 2),
-                    "Box_y1": round(box[1], 2),
-                    "Box_x2": round(box[2], 2),
-                    "Box_y2": round(box[3], 2)
+                    "Conf": conf_score,
+                    "x1": x1, "y1": y1, "x2": x2, "y2": y2
+                })
+
+                # 2. Đẩy vào JSON Object (Dạng phân cấp)
+                current_frame_info["objects"].append({
+                    "track_id": int(track_id), # Ép kiểu int cho chắc
+                    "class": class_name,
+                    "confidence": conf_score,
+                    "box": {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
                 })
         else:
-            # Nếu không detect được gì thì giữ nguyên frame gốc
             annotated_frame = frame
+        
+        # Lưu frame info vào danh sách tổng của JSON
+        json_data["frames"].append(current_frame_info)
 
-        # Ghi frame vào video output
         out.write(annotated_frame)
 
-        # In tiến độ (mỗi 50 frame)
         if frame_count % 50 == 0:
-            print(f"⏳ Đang xử lý Frame {frame_count}...")
+            print(f"⏳ Frame {frame_count}/{total_frames}")
 
-    # 4. Dọn dẹp & Xuất file
+    # 4. Lưu file
     cap.release()
     out.release()
     cv2.destroyAllWindows()
 
-    print("💾 Đang xuất file CSV metrics...")
-    df = pd.DataFrame(metrics_data)
-    if not df.empty:
-        df.to_csv(output_csv_path, index=False)
-        print(f"✅ HOÀN TẤT! Đã xử lý {frame_count} frames.")
-        print(f"   📂 Video Output: {output_video_path}")
-        print(f"   📊 Metrics File: {output_csv_path}")
-        
-        # Thống kê nhanh
-        print("\n--- THỐNG KÊ NHANH ---")
-        print(f"Tổng số đối tượng (Unique IDs): {df['Track_ID'].nunique()}")
-        print("Chi tiết:")
-        print(df.groupby('Class')['Track_ID'].nunique())
-    else:
-        print("⚠️ Cảnh báo: Không detect được đối tượng nào (Video quá tối hoặc sai class?)")
+    # Save CSV
+    print("💾 Saving CSV...")
+    pd.DataFrame(csv_data).to_csv(out_csv, index=False)
+
+    # Save JSON
+    print("💾 Saving JSON...")
+    with open(out_json, 'w', encoding='utf-8') as f:
+        json.dump(json_data, f, indent=4) # indent=4 để format đẹp, dễ đọc
+
+    print("✅ DONE!")
+    print(f"   📂 JSON Output: {out_json}")
 
 if __name__ == "__main__":
     main()
